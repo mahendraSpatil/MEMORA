@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "memora/graph.hpp"
@@ -38,6 +39,16 @@ struct EvictionResult {
     long long bridges_added = 0;
     long long analysis_calls = 0;
     long long nodes_visited = 0;
+
+    // Filled by CAFA only; used by `memora --trace` and the report.
+    struct Step {
+        int node;       // memory evicted at this step
+        double rho;     // its value per MB when it was popped from the heap
+        double damage;  // its D(v) at that moment (0 => not an articulation point)
+        std::size_t repair_edges_end = 0;  // repair_edges.size() after this step
+    };
+    std::vector<Step> steps;                        // in eviction order, before restores
+    std::vector<std::pair<int, int>> repair_edges;  // synthetic edges added by bridge repair
 
     double overshoot() const {
         return required_mb > 0.0 ? bytes_freed / required_mb : 1.0;

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <set>
@@ -215,6 +216,114 @@ void test_knapsack() {
     std::cout << "  60 instances, DP matches exhaustive search exactly\n";
 }
 
+// --- 3b. branch and bound vs exhaustive, DP, and the greedy bound --------
+void test_branch_and_bound() {
+    section("Backtracking: branch and bound vs exhaustive search and DP");
+    std::mt19937_64 rng(777);
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    const double inf = std::numeric_limits<double>::infinity();
+
+    // (a) Real-valued sizes -- what the DP cannot do without rounding.
+    long long nodes_total = 0, subsets_total = 0;
+    for (int trial = 0; trial < 300; ++trial) {
+        const int n = 1 + int(rng() % 16);
+        std::vector<double> sizes(static_cast<std::size_t>(n)), values(static_cast<std::size_t>(n));
+        double total = 0.0;
+        for (int i = 0; i < n; ++i) {
+            sizes[std::size_t(i)] = 0.1 + 9.9 * u(rng) * u(rng);
+            values[std::size_t(i)] = u(rng);
+            total += sizes[std::size_t(i)];
+        }
+        const double required = total * 1.1 * u(rng);  // ~9% of cases infeasible
+        BnBStats st;
+        std::vector<int> chosen;
+        const double bb = branch_and_bound_value_lost(sizes, values, required, &st, &chosen);
+        const double bf = brute_force_value_lost(sizes, values, required);
+        nodes_total += st.nodes;
+        subsets_total += 1LL << n;
+
+        if (bf == inf) {
+            check(bb == inf && chosen.empty(), "B&B found a solution to an infeasible instance");
+            continue;
+        }
+        if (std::abs(bb - bf) > 1e-9) {
+            check(false, "B&B " + std::to_string(bb) + " != brute force " + std::to_string(bf) +
+                             " at n=" + std::to_string(n));
+            return;
+        }
+        double freed = 0.0, lost = 0.0;
+        for (int i : chosen) {
+            freed += sizes[std::size_t(i)];
+            lost += values[std::size_t(i)];
+        }
+        check(freed >= required, "B&B returned a set that does not free enough");
+        check(std::abs(lost - bb) < 1e-9, "B&B value disagrees with its own chosen set");
+        check(st.optimal, "B&B hit the node limit on a tiny instance");
+        check(st.nodes <= (2LL << n) - 1, "B&B visited more nodes than the full tree has");
+    }
+    std::cout << "  300 real-size instances, matches exhaustive search; visited "
+              << nodes_total << " nodes where brute force checks " << subsets_total
+              << " subsets\n";
+
+    // (b) Integer sizes, larger n: the DP is exact here and brute force is not
+    // feasible, so the DP is the oracle.
+    for (int trial = 0; trial < 60; ++trial) {
+        const int n = 20 + int(rng() % 41);  // 20..60 items
+        std::vector<double> sizes(static_cast<std::size_t>(n)), values(static_cast<std::size_t>(n));
+        double total = 0.0;
+        for (int i = 0; i < n; ++i) {
+            sizes[std::size_t(i)] = double(1 + rng() % 20);
+            values[std::size_t(i)] = u(rng);
+            total += sizes[std::size_t(i)];
+        }
+        const double required = std::floor(total * (0.1 + 0.5 * u(rng)));
+        BnBStats st;
+        const double bb = branch_and_bound_value_lost(sizes, values, required, &st);
+        const double dp = optimal_value_lost(sizes, values, required, 1.0);
+        if (!st.optimal || std::abs(bb - dp) > 1e-9) {
+            check(false, "B&B " + std::to_string(bb) + " != DP " + std::to_string(dp) +
+                             " at n=" + std::to_string(n));
+            return;
+        }
+    }
+    check(true, "B&B vs DP");
+    std::cout << "  60 integer-size instances with 20-60 items, matches the DP exactly\n";
+
+    // (c) The greedy's provable guarantee: taking items in density order
+    // until the budget is covered loses at most OPT + max_i v_i. (Greedy =
+    // LP optimum + the unused fraction of one item, and LP <= OPT.)
+    for (int trial = 0; trial < 300; ++trial) {
+        const int n = 2 + int(rng() % 60);
+        std::vector<double> sizes(static_cast<std::size_t>(n)), values(static_cast<std::size_t>(n));
+        std::vector<int> order(static_cast<std::size_t>(n));
+        double total = 0.0, vmax = 0.0;
+        for (int i = 0; i < n; ++i) {
+            sizes[std::size_t(i)] = 0.1 + 9.9 * u(rng);
+            values[std::size_t(i)] = u(rng);
+            total += sizes[std::size_t(i)];
+            vmax = std::max(vmax, values[std::size_t(i)]);
+            order[std::size_t(i)] = i;
+        }
+        const double required = total * (0.05 + 0.6 * u(rng));
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+            return values[std::size_t(a)] / sizes[std::size_t(a)] <
+                   values[std::size_t(b)] / sizes[std::size_t(b)];
+        });
+        double freed = 0.0, greedy = 0.0;
+        for (int i : order) {
+            if (freed >= required) break;
+            freed += sizes[std::size_t(i)];
+            greedy += values[std::size_t(i)];
+        }
+        BnBStats st;
+        const double opt = branch_and_bound_value_lost(sizes, values, required, &st);
+        check(st.optimal, "B&B hit the node limit");
+        check(greedy >= opt - 1e-9, "greedy beat the exact optimum");
+        check(greedy <= opt + vmax + 1e-9, "greedy exceeded OPT + max value");
+    }
+    std::cout << "  300 instances: OPT <= greedy <= OPT + max value, every time\n";
+}
+
 // --- 4. every policy meets the budget ------------------------------------
 void test_budget_invariant() {
     section("Policies: budget met, overshoot bounded, repair never hurts");
@@ -397,6 +506,7 @@ int main() {
     test_tarjan();
     test_incremental_matches_full();
     test_knapsack();
+    test_branch_and_bound();
     test_budget_invariant();
     test_ablation_has_an_effect();
     test_metrics_bounds();

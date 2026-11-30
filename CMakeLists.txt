@@ -19,6 +19,7 @@ add_library(memora_core
   src/metrics.cpp
   src/knapsack.cpp
   src/benchmark.cpp
+  src/web.cpp
 )
 target_include_directories(memora_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(MSVC)

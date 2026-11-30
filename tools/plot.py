@@ -7,7 +7,7 @@ likely to be rewritten the night before, and it must not be able to change a
 result.
 
     make results     # ./bin/memora --all
-    make figures     # this script
+    make figures     # this script  (fig1-fig8)
 
 Needs only matplotlib. No pandas, no seaborn.
 """
@@ -300,17 +300,54 @@ def summary():
         gaps = defaultdict(list)
         for r in knap:
             gaps[r["policy"]].append(r["gap_pct"])
-        print("\nGreedy vs exact DP optimum (V = 120):")
+        print("\nGreedy vs exact optimum (V = 120, branch and bound on real sizes):")
         for pol, g in gaps.items():
             print(f"  {pol:>14}: {sum(g) / len(g):.2f}% above optimal "
                   f"(worst {max(g):.2f}%)")
+
+
+# --------------------------------------------------------------- figure 8
+def fig_backtrack():
+    """Backtracking with branch and bound vs the 2^n subsets brute force checks."""
+    rows = load("backtrack")
+    if not rows:
+        return
+    by = defaultdict(list)
+    for r in rows:
+        by[int(r["n"])].append(r)
+    ns = sorted(by)
+    mean = lambda xs: sum(xs) / len(xs)
+
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.0))
+    ax = axes[0]
+    ax.plot(ns, [2.0 ** n for n in ns], color="#9aa0a6", linestyle="--", linewidth=1.5,
+            label="2^n subsets (brute force)")
+    ax.plot(ns, [mean([r["bnb_nodes"] for r in by[n]]) for n in ns], marker="o",
+            markersize=4, color=COLOR["cafa_local"], linewidth=2,
+            label="branch & bound, mean nodes")
+    ax.plot(ns, [max(r["bnb_nodes"] for r in by[n]) for n in ns], marker="^",
+            markersize=4, color=COLOR["cafa_repair"], linewidth=1.2, alpha=0.8,
+            label="branch & bound, worst seed")
+    ax.set_yscale("log")
+    style(ax, "Search space actually explored", "memories (n)", "nodes / subsets")
+    ax.legend(fontsize=8, frameon=False)
+
+    ax = axes[1]
+    ax.plot(ns, [mean([r["raw_greedy_gap_pct"] for r in by[n]]) for n in ns], marker="o",
+            markersize=4, color=COLOR["size_greedy"], linewidth=2, label="greedy alone")
+    ax.plot(ns, [mean([r["greedy_gap_pct"] for r in by[n]]) for n in ns], marker="o",
+            markersize=4, color=COLOR["value_greedy"], linewidth=2,
+            label="greedy + overshoot repair")
+    style(ax, "Greedy vs exact optimum", "memories (n)", "% above optimal (mean of 5)")
+    ax.legend(fontsize=8, frameon=False)
+    save(fig, "fig8_backtrack.png")
 
 
 def main() -> int:
     if not RESULTS.exists():
         sys.exit("no results/ directory -- run `make results` first")
     for fn in (fig_density, fig_ablation, fig_pareto, fig_weight, fig_runtime,
-               fig_budget, fig_cutweight):
+               fig_budget, fig_cutweight, fig_backtrack):
         fn()
     summary()
     return 0

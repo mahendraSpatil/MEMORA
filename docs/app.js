@@ -1,6 +1,7 @@
 /* ═══════════════════════════════════════════════════════════════
    MEMORA UI — Next-Gen Interactive Graph Engine & Controls
-   Client-Side Engine for GitHub Pages & Local Deployment
+   Served by tools/serve.py: every result comes from the C++ engine.
+   Opened any other way: falls back to the built-in JavaScript port.
    ═══════════════════════════════════════════════════════════════ */
 
 // ──────────────── Palette & Configurations ────────────────
@@ -773,6 +774,65 @@ function graphToJson(graph, store, damage) {
   return { nodes, edges };
 }
 
+// ──────────────── Engine: C++ (via tools/serve.py) or built-in JS ────────────────
+// Served by tools/serve.py, the page gets every graph, benchmark and eviction
+// step from the compiled C++ engine (`memora --web ...`). Opened any other way
+// (double-click, GitHub Pages) there is no /api, so it falls back to the
+// JavaScript port above and the header badge says which engine is running.
+let ENGINE = "js";
+let ENGINE_INFO = null;
+let cppGraphParams = null;  // parameters of the graph the C++ engine built
+
+async function apiGet(action, params = {}) {
+  const qs = new URLSearchParams(params).toString();
+  const res = await fetch(`api/${action}${qs ? "?" + qs : ""}`, { cache: "no-store" });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+  return body;
+}
+
+function renderEngineBadge() {
+  const el = document.getElementById("engine-badge");
+  if (!el) return;
+  el.classList.remove("engine-cpp", "engine-js");
+  if (ENGINE === "cpp") {
+    el.textContent = `ENGINE: C++ · ${ENGINE_INFO?.compiler ?? ""}`.trim();
+    el.title = "Every graph, benchmark and eviction step on this page is computed " +
+      "by the compiled C++ engine (memora --web), served by tools/serve.py.";
+    el.classList.add("engine-cpp");
+  } else {
+    el.textContent = "ENGINE: JS PREVIEW";
+    el.title = "Opened without tools/serve.py, so the page runs its built-in " +
+      "JavaScript port. Use MEMORA.bat, option 6, for the C++ engine.";
+    el.classList.add("engine-js");
+  }
+}
+
+async function detectEngine() {
+  if (location.protocol !== "file:") {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 2500);
+      const res = await fetch("api/info", { cache: "no-store", signal: ctrl.signal });
+      clearTimeout(timer);
+      if (res.ok) {
+        const info = await res.json();
+        if (info && info.engine === "C++") {
+          ENGINE = "cpp";
+          ENGINE_INFO = info;
+        }
+      }
+    } catch (_) {
+      /* no server: stay on the JavaScript engine */
+    }
+  }
+  renderEngineBadge();
+}
+
+function hasGraph() {
+  return ENGINE === "cpp" ? cppGraphParams !== null : Boolean(clientStore && clientGraph);
+}
+
 // ──────────────── Global App State ────────────────
 let clientStore = null;
 let clientGraph = null;
@@ -1266,61 +1326,73 @@ document.getElementById("btn-toggle-labels")?.addEventListener("click", (e) => {
   renderGraph();
 });
 
-// ──────────────── Generation Handler (Client Engine) ────────────────
+// ──────────────── Generation Handler ────────────────
 const btnGenerate = document.getElementById("btn-generate");
 if (btnGenerate) {
-  btnGenerate.addEventListener("click", () => {
+  btnGenerate.addEventListener("click", async () => {
     showLoading("SYNTHESIZING MEMORY TOPOLOGY…");
-    setTimeout(() => {
-      try {
-        const n = parseInt(document.getElementById("inp-n").value, 10);
-        const n_categories = parseInt(document.getElementById("inp-categories").value, 10);
-        const target_degree = parseFloat(document.getElementById("inp-degree").value);
-        const bridge_fraction = parseFloat(document.getElementById("inp-bridges").value);
-        const seed = parseInt(document.getElementById("inp-seed").value, 10);
+    await engineReady;
+    await new Promise((r) => setTimeout(r, 40));
+    try {
+      const n = parseInt(document.getElementById("inp-n").value, 10);
+      const n_categories = parseInt(document.getElementById("inp-categories").value, 10);
+      const target_degree = parseFloat(document.getElementById("inp-degree").value);
+      const bridge_fraction = parseFloat(document.getElementById("inp-bridges").value);
+      const seed = parseInt(document.getElementById("inp-seed").value, 10);
 
-        // Run in pure JS
+      let stats;
+      if (ENGINE === "cpp") {
+        const params = { n, categories: n_categories, degree: target_degree,
+                         bridges: bridge_fraction, seed };
+        const data = await apiGet("generate", params);
+        cppGraphParams = params;
+        graphData = data.graph;
+        stats = { n: data.n, edges: data.edge_count, degree: Number(data.avg_degree),
+                  size: Number(data.total_size_mb), bridges: data.bridges, cats: data.categories };
+      } else {
         clientStore = generateStore(n, n_categories, bridge_fraction, seed);
         clientGraph = buildGraph(clientStore, target_degree, seed);
-
         const si = new StructuralIndex(clientGraph);
         si.rebuild();
         clientDamage = si.damage;
-
         graphData = graphToJson(clientGraph, clientStore, clientDamage);
-
-        // Update Telemetry Grid
-        document.getElementById("stat-n").textContent = n;
-        document.getElementById("stat-edges").textContent = clientGraph.edgeCount();
-        document.getElementById("stat-degree").textContent = ((2 * clientGraph.edgeCount()) / n).toFixed(2);
-        document.getElementById("stat-size").textContent = `${clientStore.total_size_mb.toFixed(1)} MB`;
-        document.getElementById("stat-bridges").textContent = clientStore.memories.filter((m) => m.is_bridge).length;
-        document.getElementById("stat-cats").textContent = n_categories;
-
-        const hudCount = document.getElementById("hud-node-count");
-        if (hudCount) hudCount.textContent = `V: ${n} | E: ${clientGraph.edgeCount()}`;
-
-        document.getElementById("graph-placeholder").style.display = "none";
-        const canvas = document.getElementById("graph-canvas");
-        canvas.style.display = "block";
-        resizeCanvas("graph-canvas");
-
-        const rect = canvas.getBoundingClientRect();
-        nodePositions = layoutGraph(graphData, rect.width, rect.height);
-
-        panX = 0;
-        panY = 0;
-        zoom = 1.0;
-        renderGraph();
-
-        setStatus("GRAPH ONLINE", "online");
-      } catch (err) {
-        console.error(err);
-        setStatus("GENERATION FAILED", "error");
-      } finally {
-        hideLoading();
+        stats = { n, edges: clientGraph.edgeCount(), degree: (2 * clientGraph.edgeCount()) / n,
+                  size: clientStore.total_size_mb,
+                  bridges: clientStore.memories.filter((m) => m.is_bridge).length, cats: n_categories };
       }
-    }, 40);
+
+      // Update Telemetry Grid
+      document.getElementById("stat-n").textContent = stats.n;
+      document.getElementById("stat-edges").textContent = stats.edges;
+      document.getElementById("stat-degree").textContent = stats.degree.toFixed(2);
+      document.getElementById("stat-size").textContent = `${stats.size.toFixed(1)} MB`;
+      document.getElementById("stat-bridges").textContent = stats.bridges;
+      document.getElementById("stat-cats").textContent = stats.cats;
+
+      const hudCount = document.getElementById("hud-node-count");
+      if (hudCount) hudCount.textContent = `V: ${stats.n} | E: ${stats.edges}`;
+
+      document.getElementById("graph-placeholder").style.display = "none";
+      const canvas = document.getElementById("graph-canvas");
+      canvas.style.display = "block";
+      resizeCanvas("graph-canvas");
+
+      const rect = canvas.getBoundingClientRect();
+      nodePositions = layoutGraph(graphData, rect.width, rect.height);
+
+      panX = 0;
+      panY = 0;
+      zoom = 1.0;
+      renderGraph();
+
+      setStatus("GRAPH ONLINE", "online");
+    } catch (err) {
+      console.error(err);
+      setStatus("GENERATION FAILED", "error");
+      alert(`Graph generation failed: ${err.message}`);
+    } finally {
+      hideLoading();
+    }
   });
 }
 
@@ -1409,123 +1481,139 @@ function renderBarChart(canvasId, labels, values, colors, highlightIdx, maxVal =
   }
 }
 
-// ──────────────── Benchmark Handler (Client Engine) ────────────────
+// ──────────────── Benchmark Handler ────────────────
+function renderCompareResults(results) {
+  document.getElementById("compare-placeholder").style.display = "none";
+  document.getElementById("compare-results").style.display = "flex";
+
+  let topIdx = 0;
+  let topRetention = -1;
+  let topImportance = -1;
+  let lruRetention = 0;
+
+  // Best context retention; on a tie, the policy that kept more importance.
+  results.forEach((r, idx) => {
+    const ret = r.context_retention ?? 0;
+    const imp = r.importance_retention ?? 0;
+    if (ret > topRetention || (ret === topRetention && imp > topImportance)) {
+      topRetention = ret;
+      topImportance = imp;
+      topIdx = idx;
+    }
+    if (r.policy === "lru") lruRetention = ret;
+  });
+
+  const topPolicy = results[topIdx];
+  document.getElementById("kpi-top-policy").textContent =
+    POLICY_LABELS[topPolicy.policy] || topPolicy.policy;
+  document.getElementById("kpi-top-desc").textContent = `${(
+    topRetention * 100
+  ).toFixed(1)}% pairwise context preservation`;
+
+  const diff = lruRetention > 0 ? ((topRetention - lruRetention) / lruRetention) * 100 : 0;
+  document.getElementById("kpi-gain").textContent = `+${diff.toFixed(1)}%`;
+
+  const bridgeSurv =
+    topPolicy.bridges_survived !== undefined
+      ? `${topPolicy.bridges_survived}/${topPolicy.bridges_total || topPolicy.bridges_survived}`
+      : "100%";
+  document.getElementById("kpi-bridges-saved").textContent = bridgeSurv;
+
+  const labels = results.map((r) => POLICY_LABELS[r.policy] || r.policy);
+  const retentions = results.map((r) => r.context_retention ?? 0);
+  const importances = results.map((r) => r.importance_retention ?? 0);
+  const colors = results.map((r) => POLICY_COLORS[r.policy] || "#6366f1");
+
+  renderBarChart("chart-retention", labels, retentions, colors, topIdx, 1.0);
+  renderBarChart("chart-importance", labels, importances, colors, topIdx, 1.0);
+
+  const thead = document.getElementById("results-thead");
+  const tbody = document.getElementById("results-tbody");
+  thead.innerHTML = `
+    <th>POLICY</th>
+    <th>CONTEXT RETENTION</th>
+    <th>IMPORTANCE RETENTION</th>
+    <th>FREED (MB)</th>
+    <th>BRIDGES SAVED</th>
+    <th>RUNTIME (MS)</th>
+  `;
+  tbody.innerHTML = "";
+
+  results.forEach((r, idx) => {
+    const tr = document.createElement("tr");
+    const isWinner = idx === topIdx;
+    const color = POLICY_COLORS[r.policy] || "#64748b";
+    const cRet = r.context_retention ?? 0;
+    const delta = lruRetention > 0 ? cRet - lruRetention : 0;
+    const deltaBadge =
+      delta !== 0
+        ? `<span class="diff-badge ${delta > 0 ? "pos" : "neg"}">${
+            delta > 0 ? "+" : ""
+          }${(delta * 100).toFixed(1)}%</span>`
+        : "";
+
+    tr.innerHTML = `
+      <td>
+        <div class="policy-cell">
+          <span class="policy-color-dot" style="background:${color}"></span>
+          <span>${POLICY_LABELS[r.policy] || r.policy}</span>
+          ${isWinner ? '<span class="diff-badge pos">TOP</span>' : ""}
+        </div>
+      </td>
+      <td>
+        <span class="metric-pill ${isWinner ? "top" : ""}">${cRet.toFixed(3)}</span>
+        ${deltaBadge}
+      </td>
+      <td><span class="mono">${(r.importance_retention ?? 0).toFixed(3)}</span></td>
+      <td><span class="mono">${(r.freed_mb ?? 0).toFixed(1)} MB</span></td>
+      <td><span class="mono">${r.bridges_survived ?? "—"}</span></td>
+      <td><span class="mono">${r.runtime_ms ?? 0} ms</span></td>
+    `;
+    tbody.appendChild(tr);
+  });
+}
+
 const btnRunCompare = document.getElementById("btn-run-compare");
 if (btnRunCompare) {
-  btnRunCompare.addEventListener("click", () => {
-    if (!clientStore || !clientGraph) {
+  btnRunCompare.addEventListener("click", async () => {
+    if (!hasGraph()) {
       alert("Generate a memory graph in the Graph Cockpit first!");
       return;
     }
 
     showLoading("EXECUTING EVICTION POLICIES BENCHMARK…");
-    setTimeout(() => {
-      try {
-        const budget_pct = parseFloat(document.getElementById("inp-budget").value);
-        const selected = Array.from(
-          document.querySelectorAll("#policy-checkboxes input:checked")
-        ).map((cb) => cb.value);
+    await new Promise((r) => setTimeout(r, 40));
+    try {
+      const budget_pct = parseFloat(document.getElementById("inp-budget").value);
+      const selected = Array.from(
+        document.querySelectorAll("#policy-checkboxes input:checked")
+      ).map((cb) => cb.value);
+      if (!selected.length) return;
 
-        const { results } = runPoliciesClient(clientStore, clientGraph, budget_pct, selected);
-        if (!results || !results.length) return;
-
-        document.getElementById("compare-placeholder").style.display = "none";
-        document.getElementById("compare-results").style.display = "flex";
-
-        let topIdx = 0;
-        let topRetention = -1;
-        let lruRetention = 0;
-
-        results.forEach((r, idx) => {
-          const ret = r.context_retention ?? 0;
-          if (ret > topRetention) {
-            topRetention = ret;
-            topIdx = idx;
-          }
-          if (r.policy === "lru") lruRetention = ret;
+      let results;
+      if (ENGINE === "cpp") {
+        const data = await apiGet("compare", {
+          ...cppGraphParams, budget: budget_pct, policies: selected.join(","),
         });
-
-        const topPolicy = results[topIdx];
-        document.getElementById("kpi-top-policy").textContent =
-          POLICY_LABELS[topPolicy.policy] || topPolicy.policy;
-        document.getElementById("kpi-top-desc").textContent = `${(
-          topRetention * 100
-        ).toFixed(1)}% pairwise context preservation`;
-
-        const diff = lruRetention > 0 ? ((topRetention - lruRetention) / lruRetention) * 100 : 0;
-        document.getElementById("kpi-gain").textContent = `+${diff.toFixed(1)}%`;
-
-        const bridgeSurv =
-          topPolicy.bridges_survived !== undefined
-            ? `${topPolicy.bridges_survived}/${topPolicy.bridges_total || topPolicy.bridges_survived}`
-            : "100%";
-        document.getElementById("kpi-bridges-saved").textContent = bridgeSurv;
-
-        const labels = results.map((r) => POLICY_LABELS[r.policy] || r.policy);
-        const retentions = results.map((r) => r.context_retention ?? 0);
-        const importances = results.map((r) => r.importance_retention ?? 0);
-        const colors = results.map((r) => POLICY_COLORS[r.policy] || "#6366f1");
-
-        renderBarChart("chart-retention", labels, retentions, colors, topIdx, 1.0);
-        renderBarChart("chart-importance", labels, importances, colors, topIdx, 1.0);
-
-        const thead = document.getElementById("results-thead");
-        const tbody = document.getElementById("results-tbody");
-        thead.innerHTML = `
-          <th>POLICY</th>
-          <th>CONTEXT RETENTION</th>
-          <th>IMPORTANCE RETENTION</th>
-          <th>FREED (MB)</th>
-          <th>BRIDGES SAVED</th>
-          <th>RUNTIME (MS)</th>
-        `;
-        tbody.innerHTML = "";
-
-        results.forEach((r, idx) => {
-          const tr = document.createElement("tr");
-          const isWinner = idx === topIdx;
-          const color = POLICY_COLORS[r.policy] || "#64748b";
-          const cRet = r.context_retention ?? 0;
-          const delta = lruRetention > 0 ? cRet - lruRetention : 0;
-          const deltaBadge =
-            delta !== 0
-              ? `<span class="diff-badge ${delta > 0 ? "pos" : "neg"}">${
-                  delta > 0 ? "+" : ""
-                }${(delta * 100).toFixed(1)}%</span>`
-              : "";
-
-          tr.innerHTML = `
-            <td>
-              <div class="policy-cell">
-                <span class="policy-color-dot" style="background:${color}"></span>
-                <span>${POLICY_LABELS[r.policy] || r.policy}</span>
-                ${isWinner ? '<span class="diff-badge pos">TOP</span>' : ""}
-              </div>
-            </td>
-            <td>
-              <span class="metric-pill ${isWinner ? "top" : ""}">${cRet.toFixed(3)}</span>
-              ${deltaBadge}
-            </td>
-            <td><span class="mono">${(r.importance_retention ?? 0).toFixed(3)}</span></td>
-            <td><span class="mono">${(r.freed_mb ?? 0).toFixed(1)} MB</span></td>
-            <td><span class="mono">${r.bridges_survived ?? "—"}</span></td>
-            <td><span class="mono">${r.runtime_ms ?? 0} ms</span></td>
-          `;
-          tbody.appendChild(tr);
-        });
-
-        setStatus("BENCHMARK COMPLETE", "online");
-      } catch (err) {
-        console.error(err);
-        setStatus("BENCHMARK ERROR", "error");
-      } finally {
-        hideLoading();
+        results = data.results;
+      } else {
+        results = runPoliciesClient(clientStore, clientGraph, budget_pct, selected).results;
       }
-    }, 40);
+      if (!results || !results.length) return;
+      renderCompareResults(results);
+
+      setStatus("BENCHMARK COMPLETE", "online");
+    } catch (err) {
+      console.error(err);
+      setStatus("BENCHMARK ERROR", "error");
+      alert(`Benchmark failed: ${err.message}`);
+    } finally {
+      hideLoading();
+    }
   });
 }
 
-// ──────────────── Stepper View (Client Engine) ────────────────
+// ──────────────── Stepper View ────────────────
 function renderStepperGraph() {
   const canvas = document.getElementById("stepper-canvas");
   if (!canvas || !stepperGraphData || !stepperNodePositions.length) return;
@@ -1554,7 +1642,12 @@ function renderStepperGraph() {
     ctx.moveTo(stepperNodePositions[u].x, stepperNodePositions[u].y);
     ctx.lineTo(stepperNodePositions[v].x, stepperNodePositions[v].y);
 
-    if (alive) {
+    if (alive && e.repair) {
+      // synthetic edge added by CAFA-Repair's bridge repair
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = "rgba(167, 139, 250, 0.9)";
+      ctx.lineWidth = 1.4;
+    } else if (alive) {
       ctx.strokeStyle = "rgba(255, 255, 255, 0.1)";
       ctx.lineWidth = 1.0;
     } else {
@@ -1562,6 +1655,7 @@ function renderStepperGraph() {
       ctx.lineWidth = 0.6;
     }
     ctx.stroke();
+    ctx.setLineDash([]);
   }
 
   for (let i = 0; i < nodes.length; i++) {
@@ -1645,8 +1739,8 @@ function logStep(text, type = "normal") {
 }
 
 if (btnStepInit) {
-  btnStepInit.addEventListener("click", () => {
-    if (!clientStore || !clientGraph) {
+  btnStepInit.addEventListener("click", async () => {
+    if (!hasGraph()) {
       alert("Generate a memory graph in the Graph Cockpit first!");
       return;
     }
@@ -1658,8 +1752,27 @@ if (btnStepInit) {
     }
 
     const budget_pct = parseFloat(document.getElementById("inp-step-budget").value);
-    stepperRequired = clientStore.total_size_mb * (budget_pct / 100.0);
     stepperFreed = 0;
+
+    if (ENGINE === "cpp") {
+      try {
+        showLoading("RUNNING CAFA IN THE C++ ENGINE…");
+        cppSteps = await apiGet("steps", { ...cppGraphParams, budget: budget_pct });
+      } catch (err) {
+        console.error(err);
+        setStatus("STEPPER ERROR", "error");
+        alert(`Stepper failed: ${err.message}`);
+        return;
+      } finally {
+        hideLoading();
+      }
+      cppStepIndex = 0;
+      cppRestoreDone = false;
+      stepperRequired = cppSteps.required_mb;
+      stepperGraph = null;
+      stepperGraphData = cppSteps.graph;
+    } else {
+    stepperRequired = clientStore.total_size_mb * (budget_pct / 100.0);
     stepperGraph = clientGraph.clone();
 
     stepperSI = new StructuralIndex(stepperGraph);
@@ -1678,6 +1791,7 @@ if (btnStepInit) {
     stepperRho = stepperVal.map((v, i) => v / clientStore.memories[i].size_mb);
 
     stepperGraphData = graphToJson(stepperGraph, clientStore, stepperSI.damage);
+    }
 
     document.getElementById("stepper-placeholder").style.display = "none";
     const canvas = document.getElementById("stepper-canvas");
@@ -1702,11 +1816,82 @@ if (btnStepInit) {
     stepLog.innerHTML = "";
     stepEventCount = 0;
     logStep(`[INIT] Target: Free ${stepperRequired.toFixed(2)} MB (${budget_pct}%)`, "system");
+    if (ENGINE === "cpp") {
+      logStep(`[ENGINE] C++ CAFA-Repair: ${cppSteps.steps.length} evictions computed by memora --web`, "system");
+    }
     setStatus("STEPPER READY", "online");
   });
 }
 
+let cppSteps = null;        // the C++ engine's CAFA-Repair run being replayed
+let cppStepIndex = 0;
+let cppRestoreDone = false;
+
+function updateStepGauge() {
+  const pct = Math.min(100, (stepperFreed / stepperRequired) * 100);
+  gaugePct.textContent = `${pct.toFixed(1)}%`;
+  stepBar.style.width = `${pct}%`;
+  stepText.textContent = `${stepperFreed.toFixed(2)} / ${stepperRequired.toFixed(2)} MB`;
+}
+
+function finishStepper() {
+  logStep(`[COMPLETE] Freed ${stepperFreed.toFixed(2)} MB`, "complete");
+  stepperBadge.textContent = "COMPLETE";
+  btnStepNext.disabled = true;
+  if (autoPlayTimer) {
+    clearInterval(autoPlayTimer);
+    autoPlayTimer = null;
+    btnStepAuto.querySelector(".t-txt").textContent = "AUTO";
+  }
+  return false;
+}
+
+// One step of the C++ engine's run: the eviction, any repair edges it added,
+// and D(v) for every memory afterwards, exactly as the engine computed them.
+function doStepNextCpp() {
+  if (!cppSteps) return false;
+  const steps = cppSteps.steps;
+  if (cppStepIndex >= steps.length) {
+    if (!cppRestoreDone && cppSteps.restored.length) {
+      cppRestoreDone = true;
+      for (const id of cppSteps.restored) {
+        stepperGraphData.nodes[id].alive = true;
+        logStep(`[RESTORE #${id}] overshoot repair: the budget is met without it`, "system");
+      }
+      justEvictedId = null;
+      stepperFreed = cppSteps.final_freed_mb;
+      updateStepGauge();
+      renderStepperGraph();
+      return true;
+    }
+    return finishStepper();
+  }
+
+  const st = steps[cppStepIndex++];
+  stepperGraphData.nodes[st.node].alive = false;
+  justEvictedId = st.node;
+  for (const [a, b, w] of st.repair_edges) {
+    stepperGraphData.edges.push({ source: Math.min(a, b), target: Math.max(a, b), weight: w, repair: true });
+  }
+  st.damage.forEach((d, i) => {
+    stepperGraphData.nodes[i].damage = d;
+  });
+  stepperFreed = st.freed_mb;
+  renderStepperGraph();
+  updateStepGauge();
+
+  let msg = `[EVICT #${st.node}] ${st.size_mb} MB | ρ=${st.rho.toFixed(4)}`;
+  if (st.is_bridge) msg += " | [CRITICAL BRIDGE]";
+  if (st.was_cut) msg += " | [CUT VERTEX]";
+  if (st.repair_edges.length) {
+    msg += ` | +${st.repair_edges.length} repair edge${st.repair_edges.length > 1 ? "s" : ""}`;
+  }
+  logStep(msg, st.is_bridge ? "bridge-alert" : "evict");
+  return true;
+}
+
 function doStepNext() {
+  if (ENGINE === "cpp") return doStepNextCpp();
   if (!stepperGraph || stepperFreed >= stepperRequired) {
     logStep(`[COMPLETE] Freed ${stepperFreed.toFixed(2)} MB`, "complete");
     stepperBadge.textContent = "COMPLETE";
@@ -1876,3 +2061,6 @@ document.getElementById("btn-stepper-reset")?.addEventListener("click", () => {
   stepperPanY = 0;
   renderStepperGraph();
 });
+
+// Decide the engine as soon as the page loads; handlers await this.
+const engineReady = detectEngine();

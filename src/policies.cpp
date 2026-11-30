@@ -311,6 +311,9 @@ EvictionResult cafa(const Store& store, MemoryGraph& g, double required_mb,
 
         g.kill(e.node);
         r.deleted.push_back(e.node);
+        r.steps.push_back({e.node, e.rho,
+                           index ? index->damage()[std::size_t(e.node)] : 0.0,
+                           r.repair_edges.size()});
         value_lost[std::size_t(e.node)] = value[std::size_t(e.node)];
         r.bytes_freed += sizes[std::size_t(e.node)];
 
@@ -337,9 +340,11 @@ EvictionResult cafa(const Store& store, MemoryGraph& g, double required_mb,
                     if (s >= p.bridge_threshold) {
                         g.add_edge(ranked[a], ranked[b], s);
                         ++r.bridges_added;
+                        r.repair_edges.emplace_back(ranked[a], ranked[b]);
                     }
                 }
         }
+        r.steps.back().repair_edges_end = r.repair_edges.size();
 
         // Only the component e.node was in can have changed, so re-run Tarjan
         // on that alone. With cut_weight 0 there is no structure to refresh

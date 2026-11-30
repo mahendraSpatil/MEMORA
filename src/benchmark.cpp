@@ -368,7 +368,16 @@ std::vector<Row> knapsack_gap(bool quiet) {
 
             double greedy_lost = 0.0;
             for (int v : res.deleted) greedy_lost += value[static_cast<std::size_t>(v)];
-            const double opt = optimal_value_lost(sizes, value, required, 1.0);
+
+            // Exact optimum on the real sizes, by branch and bound. The DP
+            // needs integer sizes, so it runs at 1/1000 MB resolution as an
+            // independent cross-check. (At 1 MB resolution -- the original
+            // setting -- rounding changed the instance enough that greedy
+            // sometimes "beat" the optimum.)
+            BnBStats bst;
+            const double opt_bnb = branch_and_bound_value_lost(sizes, value, required, &bst);
+            const double opt_dp = optimal_value_lost(sizes, value, required, 1000.0);
+            const double opt = bst.optimal ? opt_bnb : opt_dp;
 
             Row row;
             row.emplace_back("policy", name);
@@ -380,12 +389,117 @@ std::vector<Row> knapsack_gap(bool quiet) {
                              fmt(100.0 * (greedy_lost - opt) / std::max(opt, 1e-9), 3));
             row.emplace_back("n_deleted", fmt(res.n_deleted()));
             row.emplace_back("overshoot", fmt(res.overshoot(), 5));
+            row.emplace_back("dp_value_lost", fmt(opt_dp, 5));
+            row.emplace_back("bnb_nodes", fmt(bst.nodes));
+            row.emplace_back("bnb_optimal", bst.optimal ? "1" : "0");
             rows.push_back(std::move(row));
         }
         progress(quiet, "knapsack seed=" + std::to_string(seed), seed + 1, 8);
     }
     return rows;
 }
+
+namespace {
+
+// Backtracking (branch and bound) against exhaustive search and the DP.
+//
+// Brute force always looks at all 2^n subsets. The point of this sweep is how
+// many search-tree nodes branch and bound actually visits instead, how that
+// grows with n, and that all three exact methods agree where they can all run.
+std::vector<Row> sweep_backtrack(bool quiet) {
+    std::vector<Row> rows;
+    const std::vector<int> ns = {8, 10, 12, 14, 16, 18, 20, 30, 40, 60, 80, 120, 160, 200};
+    const int kSeeds = 5;
+    int done = 0;
+    for (int n : ns) {
+        for (int seed = 0; seed < kSeeds; ++seed) {
+            GeneratorParams gp;
+            gp.n = n;
+            gp.n_categories = 6;
+            gp.seed = static_cast<std::uint64_t>(seed);
+            const Store store = generate_store(gp);
+            const std::vector<double> value = static_features(store).combined;
+            const std::vector<double> sizes = store.sizes();
+            const double required = 0.25 * store.total_size_mb();
+
+            auto t0 = std::chrono::steady_clock::now();
+            BnBStats st;
+            const double exact = branch_and_bound_value_lost(sizes, value, required, &st);
+            auto t1 = std::chrono::steady_clock::now();
+            const double dp = optimal_value_lost(sizes, value, required, 1000.0);
+            auto t2 = std::chrono::steady_clock::now();
+
+            double brute = -1.0, brute_ms = -1.0;
+            if (n <= 20) {
+                brute = brute_force_value_lost(sizes, value, required);
+                brute_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - t2).count();
+            }
+
+            // The greedy the policies use: evict in increasing value per MB.
+            std::vector<int> order(sizes.size());
+            for (std::size_t i = 0; i < order.size(); ++i) order[i] = int(i);
+            std::sort(order.begin(), order.end(), [&](int a, int b) {
+                const double da = value[std::size_t(a)] / sizes[std::size_t(a)];
+                const double db = value[std::size_t(b)] / sizes[std::size_t(b)];
+                if (da != db) return da < db;
+                return a < b;
+            });
+            double freed = 0.0, raw_greedy = 0.0;
+            std::vector<int> taken;
+            for (int v : order) {
+                if (freed >= required) break;
+                freed += sizes[std::size_t(v)];
+                raw_greedy += value[std::size_t(v)];
+                taken.push_back(v);
+            }
+            // ... then the overshoot repair pass the policies run: restore, in
+            // decreasing value, anything the budget turns out not to need.
+            std::sort(taken.begin(), taken.end(), [&](int a, int b) {
+                if (value[std::size_t(a)] != value[std::size_t(b)])
+                    return value[std::size_t(a)] > value[std::size_t(b)];
+                return a < b;
+            });
+            double greedy = raw_greedy;
+            for (int v : taken)
+                if (freed - sizes[std::size_t(v)] >= required) {
+                    freed -= sizes[std::size_t(v)];
+                    greedy -= value[std::size_t(v)];
+                }
+
+            Row row;
+            row.emplace_back("n", fmt(n));
+            row.emplace_back("seed", fmt(seed));
+            char subsets[32];
+            std::snprintf(subsets, sizeof subsets, "%.4e", std::pow(2.0, n));
+            row.emplace_back("subsets", subsets);
+            row.emplace_back("bnb_nodes", fmt(st.nodes));
+            row.emplace_back("bnb_pruned_bound", fmt(st.pruned_bound));
+            row.emplace_back("bnb_pruned_infeasible", fmt(st.pruned_infeasible));
+            row.emplace_back("bnb_optimal", st.optimal ? "1" : "0");
+            row.emplace_back("bnb_ms",
+                             fmt(std::chrono::duration<double, std::milli>(t1 - t0).count(), 4));
+            row.emplace_back("dp_ms",
+                             fmt(std::chrono::duration<double, std::milli>(t2 - t1).count(), 4));
+            row.emplace_back("brute_ms", n <= 20 ? fmt(brute_ms, 4) : "");
+            row.emplace_back("exact_value_lost", fmt(exact, 6));
+            row.emplace_back("dp_value_lost", fmt(dp, 6));
+            row.emplace_back("brute_value_lost", n <= 20 ? fmt(brute, 6) : "");
+            row.emplace_back("raw_greedy_value_lost", fmt(raw_greedy, 6));
+            row.emplace_back("greedy_value_lost", fmt(greedy, 6));
+            row.emplace_back("raw_greedy_gap_pct",
+                             fmt(100.0 * (raw_greedy - exact) / std::max(exact, 1e-9), 3));
+            row.emplace_back("greedy_gap_pct",
+                             fmt(100.0 * (greedy - exact) / std::max(exact, 1e-9), 3));
+            rows.push_back(std::move(row));
+            progress(quiet, "backtrack n=" + std::to_string(n), ++done,
+                     int(ns.size()) * kSeeds);
+        }
+    }
+    return rows;
+}
+
+}  // namespace
 
 const std::vector<Sweep>& sweeps() {
     static const std::vector<Sweep> s = {
@@ -398,6 +512,7 @@ const std::vector<Sweep>& sweeps() {
         {"correlation", "importance vs degree correlation", &sweep_correlation},
         {"bridges", "how much depends on bridge memories existing", &sweep_bridges},
         {"scale", "V = 100..10000, for the timing plot", &sweep_scale},
+        {"backtrack", "branch and bound vs 2^n brute force vs DP", &sweep_backtrack},
     };
     return s;
 }

@@ -1337,3 +1337,29 @@ input[type="range"]::-webkit-slider-thumb:hover {
     grid-template-columns: 1fr;
   }
 }
+
+/* ── Engine badge: which engine produced what is on screen ── */
+.engine-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.8px;
+  padding: 3px 10px;
+  margin-right: 4px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  color: #cbd5e1;
+  background: rgba(15, 23, 42, 0.6);
+  white-space: nowrap;
+  cursor: help;
+}
+.engine-badge.engine-cpp {
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.55);
+  box-shadow: 0 0 12px rgba(52, 211, 153, 0.25);
+}
+.engine-badge.engine-js {
+  color: #fbbf24;
+  border-color: rgba(251, 191, 36, 0.5);
+}
+

@@ -10,9 +10,29 @@ No external dependencies. `g++` and `make` are enough.
 make            # builds bin/memora and bin/memora_tests
 make test       # validation suite (Tarjan vs brute force, DP vs exhaustive, ...)
 make demo       # one configuration, table on stdout
+make trace      # one 16-memory graph, every step printed (the viva demo)
+make web        # the website, live on the C++ engine (python3, stdlib only)
 make results    # every sweep -> results/*.csv   (~30 s, includes V = 10,000)
 make figures    # charts from the CSVs           (needs python3 + matplotlib)
 ```
+
+**On Windows:** double-click **`MEMORA.bat`**. It finds Visual Studio's CMake,
+builds on first run, and opens a menu: tests, the viva demo, the policy
+comparison, sparse vs dense, the website, charts, and commit + push. The only
+prerequisite is Visual Studio with the "Desktop development with C++" workload.
+
+**The website runs on the C++ engine.** `tools/serve.py` (MEMORA.bat option 6,
+or `make web`) serves `docs/` and answers the page's requests by running
+`memora --web generate|compare|steps`, so every graph, benchmark row and
+eviction step on screen is computed by the compiled program. The header badge
+says `ENGINE: C++` and names the compiler. Opened any other way (double-click,
+GitHub Pages) the page falls back to a JavaScript port of the same algorithms
+and labels itself `ENGINE: JS PREVIEW`; its numbers are not the C++ numbers.
+
+**[ANALYSIS.md](ANALYSIS.md)** has the algorithm analysis for CS3212: the
+problem as an ILP, the NP-hardness reduction, correctness proofs (Tarjan, D(v),
+greedy, repair pass), a complexity table for every policy, and the
+syllabus mapping.
 
 ---
 
@@ -100,11 +120,19 @@ freed, mean of 10 seeds. Every policy frees the same bytes from the same input.
    neighbours (CAFA-R, ~20 lines, O(deg²) per deletion) recovers more context
    than any amount of weight tuning — 0.997 even at degree 2.
 
-Two further results worth a slide:
+Three further results worth a slide:
 
-- **Greedy is near-optimal.** Against an exact O(V·B) knapsack DP at V = 120,
-  the greedy lands **2.7%** above optimal for `value_greedy` and **3.8%** for
-  `cafa_local` (worst case 8.1%).
+- **Greedy is near-optimal, and provably so in absolute terms.** Against the
+  exact optimum at V = 120 (branch and bound on the real sizes, confirmed by
+  the DP), the greedy lands **3.0%** above optimal for `value_greedy` and
+  **3.4%** for `cafa_local` (worst case 8.1%). It is never more than one
+  memory's value above optimal (proof in ANALYSIS.md), but on small budgets
+  that one memory can be a large share: `results/backtrack.csv` has a
+  40-memory instance at 78%.
+- **Backtracking with an LP bound makes the exact answer cheap here.** Brute
+  force checks all 2ⁿ subsets; branch and bound visits at most 675 nodes at
+  n = 200 (`fig8_backtrack.png`). Value proportional to size is the hard case,
+  and there it degrades towards exponential, as an NP-hard problem must.
 - **The incremental update is mostly not worth its cost.** `cafa_local`
   re-runs Tarjan on the affected component after every deletion and beats the
   score-once `cafa_static` by roughly 1.5 points — for **750× the runtime** at
@@ -140,12 +168,16 @@ src/
   scoring.cpp       rank normalisation, retention value, value density
   policies.cpp      random/FIFO/LRU/LFU/size, the ablations, CAFA
   metrics.cpp       survivor-relative retention, held-out context queries
-  knapsack.cpp      exact DP reference and brute force
+  knapsack.cpp      exact DP, branch-and-bound backtracking, brute force
   benchmark.cpp     sweeps -> CSV
-  main.cpp          CLI
+  web.cpp           JSON for the website (memora --web ...)
+  main.cpp          CLI, including --trace and --web
 tests/test_main.cpp validation suite (no framework, plain assertions)
 tools/plot.py       figures from results/*.csv (matplotlib only)
+tools/serve.py      website server: docs/ + /api -> memora --web (stdlib only)
+docs/               the website (GitHub Pages serves this folder)
 reference/python/   the Python prototype, kept as a second implementation
+ANALYSIS.md         proofs, complexity, syllabus mapping (CS3212)
 ```
 
 ### Data structures, and where they are
@@ -158,6 +190,7 @@ reference/python/   the Python prototype, kept as a second implementation
 | DFS stack (explicit) | `tarjan.cpp` | iterative Tarjan, O(V+E) |
 | Union of hash sets | `build_graph`, `graph.cpp` | candidate edge dedup |
 | 1-D DP table | `knapsack.cpp` | O(V·B) exact reference |
+| Prefix sums + binary search | `knapsack.cpp` | O(log n) LP bound in branch and bound |
 
 ---
 
@@ -201,6 +234,12 @@ NetworkX's `articulation_points` on 200 random graphs, and the C++ version is
 validated against a brute-force recomputation of connectivity on 300 more.
 Keeping both is how the structural core was checked without trusting either
 one on its own.
+
+Seeded runs are identical for a given compiler and standard library. The
+distributions in `<random>` (normal, lognormal, gamma, Poisson) are
+implementation-defined, so a GCC/libstdc++ build and an MSVC build can generate
+different synthetic datasets from the same seed. The numbers in this README
+come from GCC. Regenerate on one toolchain before comparing anything.
 
 ## Deferred to future work
 
